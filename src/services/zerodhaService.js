@@ -1,6 +1,9 @@
 import { KiteConnect } from 'kiteconnect';
 import { supabase } from '../db/supabaseClient.js';
 
+const INSTRUMENT_CACHE_TTL_MS = 60 * 1000;
+const instrumentCache = new Map();
+
 // ===============================
 // Get API key per account
 // ===============================
@@ -8,6 +11,71 @@ function getApiKey(accountId) {
   if (accountId === 'PDM') return process.env.KITE_API_KEY_Z2;
   if (accountId === 'PSM') return process.env.KITE_API_KEY_Z3;
   return process.env.KITE_API_KEY_Z1;
+}
+
+async function getInstrumentList(kite, exchange) {
+  const cached = instrumentCache.get(exchange);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise;
+  }
+
+  const entry = {
+    expiresAt: Date.now() + INSTRUMENT_CACHE_TTL_MS,
+    promise: null,
+  };
+  entry.promise = Promise.resolve()
+    .then(() => kite.getInstruments(exchange))
+    .then((instruments) => {
+      if (!Array.isArray(instruments)) {
+        throw new Error(`Zerodha returned an invalid ${exchange} instrument list`);
+      }
+      return instruments;
+    })
+    .catch((error) => {
+      if (instrumentCache.get(exchange) === entry) {
+        instrumentCache.delete(exchange);
+      }
+      throw error;
+    });
+
+  instrumentCache.set(exchange, entry);
+  return entry.promise;
+}
+
+async function resolveSellTradingSymbol(kite, symbol, exchange) {
+  const normalizedSymbol = String(symbol || '').trim().toUpperCase();
+  if (!normalizedSymbol) {
+    throw new Error('Stock symbol is required for Zerodha sell orders');
+  }
+
+  const instruments = await getInstrumentList(kite, exchange);
+  const matchingInstruments = instruments.filter(
+    (instrument) => String(instrument.exchange || '').toUpperCase() === exchange
+  );
+  const exactMatch = matchingInstruments.find(
+    (instrument) => String(instrument.tradingsymbol || '').trim().toUpperCase() === normalizedSymbol
+  );
+
+  if (exactMatch) {
+    return exactMatch.tradingsymbol;
+  }
+
+  if (exchange === 'NSE') {
+    const t2tSymbols = new Set([`${normalizedSymbol}-BE`, `${normalizedSymbol}-BZ`]);
+    const t2tMatches = matchingInstruments.filter(
+      (instrument) => t2tSymbols.has(String(instrument.tradingsymbol || '').trim().toUpperCase())
+    );
+
+    if (t2tMatches.length === 1) {
+      return t2tMatches[0].tradingsymbol;
+    }
+
+    if (t2tMatches.length > 1) {
+      throw new Error(`Multiple NSE trade-to-trade instruments found for ${normalizedSymbol}`);
+    }
+  }
+
+  throw new Error(`Zerodha instrument ${exchange}:${normalizedSymbol} was not found`);
 }
 
 // ===============================
@@ -271,9 +339,11 @@ async function placeSellOrder(accountId, symbol, quantity, orderType, price, exc
     });
 
     const normalizedExchange = String(exchange || 'NSE').trim().toUpperCase();
+    const resolvedExchange = normalizedExchange === 'BSE' ? 'BSE' : 'NSE';
+    const resolvedSymbol = await resolveSellTradingSymbol(kite, symbol, resolvedExchange);
     const orderPayload = {
-      exchange: normalizedExchange === 'BSE' ? 'BSE' : 'NSE',
-      tradingsymbol: symbol,
+      exchange: resolvedExchange,
+      tradingsymbol: resolvedSymbol,
       transaction_type: "SELL",
       quantity: quantity,
       order_type: orderType === "MARKET" ? "MARKET" : "LIMIT",
