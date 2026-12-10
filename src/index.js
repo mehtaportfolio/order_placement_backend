@@ -200,6 +200,7 @@ const { startOrderTracker } = await import('./services/orderTrackerService.js');
 const { default: surveillanceRoutes } = await import('./routes/surveillanceRoutes.js');
 const { startSurveillanceCron } = await import('./services/surveillance/surveillanceCron.js');
 const { default: initializeZerodhaScheduler } = await import('./services/zerodha/scheduler.js');
+const { startOpenPositionSyncScheduler } = await import('./services/openPositionSyncScheduler.js');
 
 
 // Attach only the routes needed by the equity order placement frontend
@@ -288,6 +289,12 @@ try {
   initializeZerodhaScheduler();
 } catch (err) {
   console.error('[Startup] Error starting Zerodha scheduler:', err.message);
+}
+
+try {
+  startOpenPositionSyncScheduler();
+} catch (err) {
+  console.error('[Startup] Error starting open position sync scheduler:', err.message);
 }
 
   (async () => {

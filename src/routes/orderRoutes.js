@@ -4,6 +4,9 @@ import * as orderController from '../controllers/orderController.js';
 const router = express.Router();
 
 router.get('/distinct-brokers-accounts', orderController.getDistinctBrokersAndAccounts);
+router.get('/stock-insight', orderController.getStockInsight);
+router.put('/stock-insight/transactions/:id', orderController.updateStockInsightTransaction);
+router.delete('/stock-insight/transactions/:id', orderController.deleteStockInsightTransaction);
 router.get('/account-status', orderController.getAccountStatus);
 router.get('/distinct-stock-names', orderController.getDistinctStockNames);
 router.get('/open-transactions', orderController.getOpenTransactions);

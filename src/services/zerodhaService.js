@@ -1,5 +1,6 @@
 import { KiteConnect } from 'kiteconnect';
 import { supabase } from '../db/supabaseClient.js';
+import { getIndiaDateString } from '../utils/indiaDate.js';
 
 const INSTRUMENT_CACHE_TTL_MS = 60 * 1000;
 const instrumentCache = new Map();
@@ -110,7 +111,7 @@ async function fetchAndAggregateTradesForAccount(accountId) {
     });
 
     const orders = await kite.getOrders();
-    const today = new Date().toISOString().split('T')[0];
+    const today = getIndiaDateString();
 
     const todayOrders = (orders || []).filter((order) => {
       const txnType = String(order.transaction_type || order.order_type || '').toUpperCase();
@@ -120,7 +121,7 @@ async function fetchAndAggregateTradesForAccount(accountId) {
       if (!ts) return false;
 
       try {
-        return new Date(ts).toISOString().split('T')[0] === today;
+        return getIndiaDateString(new Date(ts)) === today;
       } catch (err) {
         return false;
       }

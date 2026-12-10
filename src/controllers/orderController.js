@@ -54,6 +54,245 @@ export async function getDistinctBrokersAndAccounts(req, res) {
   }
 }
 
+const stockInsightTransactionFields = 'id, stock_name, buy_date, sell_date, quantity, buy_price, sell_price, account_type, account_name, equity_type, broker_name';
+const stockInsightOptionFields = 'account_type, account_name, equity_type, broker_name';
+const stockInsightFilterFields = ['account_type', 'account_name', 'equity_type', 'broker_name'];
+
+const parseMultiValueQuery = (value) => {
+  const values = Array.isArray(value) ? value : value ? [value] : [];
+  return values.flatMap((item) => String(item).split(','))
+    .map((item) => item.trim())
+    .filter(Boolean);
+};
+
+const isValidDateFilter = (value) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  !Number.isNaN(new Date(`${value}T00:00:00.000Z`).getTime()) &&
+  new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) === value;
+
+export async function getStockInsight(req, res) {
+  try {
+    const fromDate = String(req.query.from_date || '').trim();
+    const toDate = String(req.query.to_date || '').trim();
+    const dateField = String(req.query.date_field || 'buy_date').trim();
+
+    if (!['buy_date', 'sell_date'].includes(dateField)) {
+      return res.status(400).json({ error: 'Date field must be buy_date or sell_date.' });
+    }
+
+    if ((fromDate && !isValidDateFilter(fromDate)) || (toDate && !isValidDateFilter(toDate))) {
+      return res.status(400).json({ error: 'Date filters must use a valid YYYY-MM-DD date.' });
+    }
+
+    if (fromDate && toDate && fromDate > toDate) {
+      return res.status(400).json({ error: 'From date must be on or before to date.' });
+    }
+
+    const selectedFilters = stockInsightFilterFields
+      .map((field) => [field, parseMultiValueQuery(req.query[field])])
+      .filter(([, values]) => values.length > 0);
+    const accountTypeFilter = selectedFilters.find(([field]) => field === 'account_type')?.[1] || [];
+
+    const transactionFilters = [
+      ...(fromDate ? [(query) => query.gte(dateField, fromDate)] : []),
+      ...(toDate ? [(query) => query.lte(dateField, toDate)] : []),
+      ...selectedFilters
+        .filter(([field]) => field !== 'account_type')
+        .map(([field, values]) => (query) => query.in(field, values)),
+    ];
+
+    const [optionResult, transactionResult] = await Promise.all([
+      fetchAllRows(supabase, 'stock_transactions', {
+        select: stockInsightOptionFields,
+        chunkSize: 1000,
+      }),
+      fetchAllRows(supabase, 'stock_transactions', {
+        select: stockInsightTransactionFields,
+        filters: transactionFilters,
+        order: { column: 'buy_date', ascending: false },
+        chunkSize: 1000,
+      }),
+    ]);
+
+    if (optionResult.error) throw optionResult.error;
+    if (transactionResult.error) throw transactionResult.error;
+
+    const filteredTransactions = (transactionResult.data || []).filter((transaction) =>
+      !accountTypeFilter.length || accountTypeFilter.some((value) =>
+        String(transaction.account_type || '').trim().toLowerCase() === value.toLowerCase()
+      )
+    );
+    const stockNames = [...new Set(filteredTransactions
+      .map((transaction) => transaction.stock_name)
+      .filter(Boolean))];
+    let pricesByStock = new Map();
+    if (stockNames.length) {
+      const { data: priceRows, error: priceError } = await fetchAllRows(supabase, 'stock_mapping', {
+        select: 'stock_name, cmp',
+        filters: [(query) => query.in('stock_name', stockNames)],
+        chunkSize: 1000,
+      });
+
+      if (priceError) throw priceError;
+      pricesByStock = new Map((priceRows || []).map((row) => [row.stock_name, row.cmp]));
+    }
+
+    const options = Object.fromEntries(stockInsightFilterFields.map((field) => {
+      const values = (optionResult.data || [])
+        .map((row) => String(row[field] || '').trim())
+        .filter(Boolean);
+
+      if (field === 'account_type') {
+        const distinctAccountTypes = new Map();
+        values.forEach((value) => {
+          const normalized = value.toLowerCase();
+          if (!distinctAccountTypes.has(normalized)) {
+            distinctAccountTypes.set(
+              normalized,
+              normalized.replace(/(^|[\s_-])([a-z])/g, (_, separator, letter) => `${separator}${letter.toUpperCase()}`)
+            );
+          }
+        });
+        return [field, [...distinctAccountTypes.values()].sort((first, second) => first.localeCompare(second))];
+      }
+
+      return [field, [...new Set(values)].sort((first, second) => first.localeCompare(second))];
+    }));
+
+    res.json({
+      options,
+      transactions: filteredTransactions.map((transaction) => ({
+        ...transaction,
+        cmp: pricesByStock.get(transaction.stock_name) ?? null,
+      })),
+    });
+  } catch (error) {
+    console.error('[getStockInsight] Failed to fetch stock transactions:', error.message);
+    res.status(500).json({ error: error.message || 'Failed to load stock insight' });
+  }
+}
+
+export async function updateStockInsightTransaction(req, res) {
+  try {
+    const transactionId = resolveIncomingTransactionId(req.params.id);
+    if (!transactionId) {
+      return res.status(400).json({ error: 'A valid transaction id is required.' });
+    }
+
+    const editableFields = [
+      'stock_name',
+      'buy_date',
+      'sell_date',
+      'quantity',
+      'buy_price',
+      'sell_price',
+      'account_type',
+      'account_name',
+      'equity_type',
+      'broker_name',
+    ];
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? req.body
+      : {};
+    const payload = Object.fromEntries(editableFields
+      .filter((field) => Object.prototype.hasOwnProperty.call(body, field))
+      .map((field) => [field, body[field]]));
+
+    if (!Object.keys(payload).length) {
+      return res.status(400).json({ error: 'At least one editable transaction field is required.' });
+    }
+
+    for (const field of ['stock_name', 'account_name']) {
+      if (Object.prototype.hasOwnProperty.call(payload, field)) {
+        if (typeof payload[field] !== 'string' || !payload[field].trim()) {
+          return res.status(400).json({ error: `${field} cannot be empty.` });
+        }
+        payload[field] = payload[field].trim();
+      }
+    }
+
+    for (const field of ['account_type', 'equity_type', 'broker_name']) {
+      if (Object.prototype.hasOwnProperty.call(payload, field)) {
+        payload[field] = payload[field] == null || !String(payload[field]).trim()
+          ? null
+          : String(payload[field]).trim();
+      }
+    }
+
+    for (const field of ['buy_date', 'sell_date']) {
+      if (!Object.prototype.hasOwnProperty.call(payload, field)) continue;
+      if (field === 'sell_date' && (payload[field] === null || payload[field] === '')) {
+        payload[field] = null;
+      } else if (typeof payload[field] !== 'string' || !isValidDateFilter(payload[field])) {
+        return res.status(400).json({ error: `${field} must be a valid YYYY-MM-DD date.` });
+      }
+    }
+
+    for (const field of ['quantity', 'buy_price', 'sell_price']) {
+      if (!Object.prototype.hasOwnProperty.call(payload, field)) continue;
+      if (field === 'sell_price' && (payload[field] === null || payload[field] === '')) {
+        payload[field] = null;
+        continue;
+      }
+      const value = Number(payload[field]);
+      if (!Number.isFinite(value) || value < 0 || (field === 'quantity' && value === 0)) {
+        return res.status(400).json({ error: `${field} must be a valid ${field === 'quantity' ? 'positive' : 'non-negative'} number.` });
+      }
+      payload[field] = value;
+    }
+
+    const { data, error } = await supabase
+      .from('stock_transactions')
+      .update(payload)
+      .eq('id', transactionId)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      console.error('[updateStockInsightTransaction] Database error:', error.message);
+      return res.status(500).json({ error: error.message || 'Failed to update transaction.' });
+    }
+
+    if (!data) {
+      return res.status(404).json({ error: 'Transaction not found.' });
+    }
+
+    res.json({ transaction: data });
+  } catch (error) {
+    console.error('[updateStockInsightTransaction] Failed to update transaction:', error.message);
+    res.status(500).json({ error: error.message || 'Failed to update transaction.' });
+  }
+}
+
+export async function deleteStockInsightTransaction(req, res) {
+  try {
+    const transactionId = resolveIncomingTransactionId(req.params.id);
+    if (!transactionId) {
+      return res.status(400).json({ error: 'A valid transaction id is required.' });
+    }
+
+    const { data, error } = await supabase
+      .from('stock_transactions')
+      .delete()
+      .eq('id', transactionId)
+      .select('id');
+
+    if (error) {
+      console.error('[deleteStockInsightTransaction] Database error:', error.message);
+      return res.status(500).json({ error: error.message || 'Failed to delete transaction.' });
+    }
+
+    if (!data?.length) {
+      return res.status(404).json({ error: 'Transaction not found.' });
+    }
+
+    res.json({ success: true, id: transactionId });
+  } catch (error) {
+    console.error('[deleteStockInsightTransaction] Failed to delete transaction:', error.message);
+    res.status(500).json({ error: error.message || 'Failed to delete transaction.' });
+  }
+}
+
 export async function getAccountStatus(req, res) {
   try {
     const zerodhaAccounts = ['PM', 'PDM', 'PSM'];

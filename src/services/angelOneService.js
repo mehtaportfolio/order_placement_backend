@@ -4,6 +4,7 @@ import cron from 'node-cron';
 import axios from 'axios';
 import { supabase } from '../db/supabaseClient.js';
 import { fetchAllRows, insertRows, updateRows, deleteRows, upsertRows } from '../db/queries.js';
+import { getIndiaDateString } from '../utils/indiaDate.js';
 
 const MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json";
 
@@ -453,7 +454,7 @@ export async function fetchTodayBuyTrades(options = {}) {
     }
 
     try {
-        const today = new Date().toISOString().split("T")[0];
+        const today = getIndiaDateString();
         const clientId = process.env.ANGEL_CLIENT_ID || 'PM';
         const formatted = [];
 
@@ -489,11 +490,11 @@ export async function fetchTodayBuyTrades(options = {}) {
             const ts = order.orderdate || order.orderdatetime || order.filltime || order.datetime || order.updatedtime || order.updatetime || order.exchtime || order.exchorderupdatetime || order.order_date;
             if (!ts) return null;
             const date = new Date(ts);
-            if (!isNaN(date.getTime())) return date.toISOString().split('T')[0];
+            if (!isNaN(date.getTime())) return getIndiaDateString(date);
             // Fallback for formats like 20-Oct-2020 13:10:59
             const normalized = String(ts).replace(/-/g, ' ').replace(/:/g, ':');
             const parsed = new Date(normalized);
-            return !isNaN(parsed.getTime()) ? parsed.toISOString().split('T')[0] : null;
+            return !isNaN(parsed.getTime()) ? getIndiaDateString(parsed) : null;
         };
 
         const getFilledQuantity = (order) => {

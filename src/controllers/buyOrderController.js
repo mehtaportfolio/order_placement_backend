@@ -3,11 +3,13 @@ import * as zerodhaService from '../services/zerodhaService.js';
 import * as angelService from '../services/angelOneService.js';
 import { fetchAllRows } from '../db/queries.js';
 import { getSurveillanceRestrictionForOrder } from '../utils/surveillanceRestriction.js';
+import { getIndiaDateString } from '../utils/indiaDate.js';
 
 const ALLOWED_ACCOUNTS = ['PM', 'PDM', 'PSM'];
 const ALLOWED_BROKERS = ['zerodha', 'angel'];
 const ALLOWED_ORDER_TYPES = ['LIMIT', 'MARKET'];
 const ALLOWED_TRANSACTION_TYPES = ['BUY', 'SELL'];
+let openPositionSyncInProgress = false;
 
 export async function getStockMaster(req, res) {
   try {
@@ -342,7 +344,7 @@ export async function placeBuyOrder(req, res) {
 export async function getOpenPositions(req, res) {
   try {
     // Fetch all equity positions from today
-    const today = new Date().toISOString().split('T')[0];
+    const today = getIndiaDateString();
     const { data: positions, error } = await fetchAllRows(supabase, 'equity_positions', {
       select: 'id, broker, account_id, symbol, quantity, average_price, last_price, position_date',
       filters: [(q) => q.gte('position_date', today)],
@@ -598,7 +600,7 @@ export async function savePositionsToTransactionsInternal(today) {
 
 export async function savePositionsToTransactions(req, res) {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getIndiaDateString();
     const result = await savePositionsToTransactionsInternal(today);
 
     if (!result.ok) {
@@ -612,9 +614,17 @@ export async function savePositionsToTransactions(req, res) {
   }
 }
 
-export async function syncOpenPositions(req, res) {
+export async function runOpenPositionSync() {
+  if (openPositionSyncInProgress) {
+    return {
+      status: 409,
+      body: { success: false, message: 'An open positions sync is already in progress' }
+    };
+  }
+
+  openPositionSyncInProgress = true;
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getIndiaDateString();
     const syncResults = [];
     const zerodhaAccounts = ['PM', 'PDM', 'PSM'];
 
@@ -649,7 +659,10 @@ export async function syncOpenPositions(req, res) {
     }
 
     if (successCount === 0) {
-      return res.status(500).json({ success: false, message: 'All broker syncs failed', ...response });
+      return {
+        status: 500,
+        body: { success: false, message: 'All broker syncs failed', ...response }
+      };
     }
 
     try {
@@ -661,12 +674,15 @@ export async function syncOpenPositions(req, res) {
 
     const saveResult = await savePositionsToTransactionsInternal(today);
     if (!saveResult.ok) {
-      return res.status(saveResult.status || 500).json({
-        success: false,
-        ...response,
-        save: saveResult,
-        error: saveResult.error || 'Failed to save positions'
-      });
+      return {
+        status: saveResult.status || 500,
+        body: {
+          success: false,
+          ...response,
+          save: saveResult,
+          error: saveResult.error || 'Failed to save positions'
+        }
+      };
     }
 
     response.success = true;
@@ -680,9 +696,18 @@ export async function syncOpenPositions(req, res) {
         ? `Synced positions from brokers; ${saveResult.duplicates} duplicate${saveResult.duplicates === 1 ? '' : 's'} skipped`
         : 'Synced positions from brokers; no new transactions were created';
 
-    return res.json(response);
+    return { status: 200, body: response };
+  } finally {
+    openPositionSyncInProgress = false;
+  }
+}
+
+export async function syncOpenPositions(req, res) {
+  try {
+    const result = await runOpenPositionSync();
+    return res.status(result.status).json(result.body);
   } catch (err) {
     console.error('[BuyOrder] syncOpenPositions error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal error' });
+    return res.status(500).json({ error: err.message || 'Internal error' });
   }
 }
